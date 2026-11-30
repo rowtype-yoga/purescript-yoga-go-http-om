@@ -100,6 +100,13 @@ type CrashRoute = Route GET
   {}
   (ok :: { body :: String })
 
+type TeamRoute = Route GET
+  "team"
+  {}
+  (ok :: { body :: Array Member })
+
+type Member = { id :: Int, name :: String, nickname :: Maybe String }
+
 type DependencyRoute = Route GET
   "dependency"
   {}
@@ -119,6 +126,7 @@ type API =
   , notModified :: NotModifiedRoute
   , crash :: CrashRoute
   , slow :: SlowRoute
+  , team :: TeamRoute
   }
 
 type DependencyAPI = { dependency :: DependencyRoute }
@@ -181,6 +189,9 @@ crashHandler :: Handler CrashRoute ()
 crashHandler = handle do
   liftIO (throwIO (error "boom") :: IO Unit)
   respond @"ok" "unreachable"
+
+teamHandler :: Handler TeamRoute ()
+teamHandler = handle (respond @"ok" [ { id: 1, name: "Alice", nickname: Nothing }, { id: 2, name: "Robert", nickname: Just "Bob" } ])
 
 dependencyHandler :: Handler DependencyRoute (prefix :: String)
 dependencyHandler = handle do
@@ -271,6 +282,7 @@ withServer test = bracket acquire (closeAff <<< _.server) (test <<< _.fixture)
         , notModified: notModifiedHandler
         , crash: crashHandler
         , slow: slowHandler
+        , team: teamHandler
         }
         value
       pure value
@@ -356,6 +368,13 @@ spec = around withServer
           status response `shouldEqual` 201
           HTTP.responseHeader (HeaderName "x-test") response `shouldEqual` Just (HeaderValue "present")
           HTTP.responseBody response `shouldEqual` "created"
+
+        it "sends an array of records as JSON and a string as plain text" \fixture -> do
+          team <- get fixture "/team"
+          plain <- get fixture "/numbers/latest"
+          HTTP.responseBody team `shouldEqual` "[{\"name\":\"Alice\",\"id\":1},{\"nickname\":\"Bob\",\"name\":\"Robert\",\"id\":2}]"
+          HTTP.responseHeader (HeaderName "content-type") team `shouldEqual` Just (HeaderValue "application/json; charset=utf-8")
+          HTTP.responseHeader (HeaderName "content-type") plain `shouldEqual` Just (HeaderValue "text/plain; charset=utf-8")
 
         it "sends bodyless 204 and 304 responses" \fixture -> do
           noContent <- post fixture "/no-content" "" []

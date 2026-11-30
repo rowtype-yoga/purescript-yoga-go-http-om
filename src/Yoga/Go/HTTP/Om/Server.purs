@@ -12,6 +12,7 @@ module Yoga.Go.HTTP.Om.Server
   , BodyKind(..)
   , Serving
   , Reply
+  , ReplyBody(..)
   , Sending
   , createServer
   , addRoute
@@ -34,7 +35,6 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..), either)
-import Data.Maybe (Maybe(..))
 import Data.Newtype (class Newtype, un)
 import Data.Time.Duration (Milliseconds(..))
 import Data.Tuple (fst, snd)
@@ -151,7 +151,14 @@ addServing method path bodyKind serving server = addRouteImpl method path (bodyK
 
 type Serving = RequestHandle -> Effect Unit -> IO Unit
 
-type Reply = { status :: Int, headers :: Object String, body :: Maybe Foreign }
+type Reply = { status :: Int, headers :: Object String, body :: ReplyBody }
+
+-- | What a reply sends: no body, a value (a string as plain text, `null` and `undefined` as no
+-- | body, anything else as its JSON), or JSON written already.
+data ReplyBody
+  = NoBody
+  | ValueBody Foreign
+  | JSONBody String
 
 type Sending m =
   { reply :: Reply -> RequestHandle -> m Unit
@@ -222,27 +229,29 @@ requestData request =
 -- | Answer with the status, headers and body: a string body is plain text, `null` and
 -- | `undefined` send no body, anything else is JSON.
 sendResponse :: Int -> Object String -> Foreign -> RequestHandle -> IO Unit
-sendResponse status headers body = sendingIO.reply { status, headers, body: Just body }
+sendResponse status headers body = sendingIO.reply { status, headers, body: ValueBody body }
 
 sendResponseAff :: Int -> Object String -> Foreign -> RequestHandle -> Aff Unit
-sendResponseAff status headers body = sendingAff.reply { status, headers, body: Just body }
+sendResponseAff status headers body = sendingAff.reply { status, headers, body: ValueBody body }
 
 -- | Answer with the status and headers only.
 sendResponseWithoutBody :: Int -> Object String -> RequestHandle -> IO Unit
-sendResponseWithoutBody status headers = sendingIO.reply { status, headers, body: Nothing }
+sendResponseWithoutBody status headers = sendingIO.reply { status, headers, body: NoBody }
 
 sendResponseWithoutBodyAff :: Int -> Object String -> RequestHandle -> Aff Unit
-sendResponseWithoutBodyAff status headers = sendingAff.reply { status, headers, body: Nothing }
+sendResponseWithoutBodyAff status headers = sendingAff.reply { status, headers, body: NoBody }
 
 sendReply :: Reply -> RequestHandle -> Effect Unit
 sendReply { status, headers, body } request = case body of
-  Nothing -> send false "" ""
-  Just value -> case typeOf value of
+  NoBody -> send false "" ""
+  JSONBody text -> send true text jsonType
+  ValueBody value -> case typeOf value of
     "string" -> send true (unsafeFromForeign value) "text/plain; charset=utf-8"
     _
       | isNull value || isUndefined value -> send false "" ""
-      | otherwise -> send true (unsafeStringify value) "application/json; charset=utf-8"
+      | otherwise -> send true (unsafeStringify value) jsonType
   where
+  jsonType = "application/json; charset=utf-8"
   send hasBody text defaultType = sendResponseImpl status (map fst entries) (map snd entries) hasBody text defaultType request
   entries = Object.toUnfoldable headers :: Array (String /\ String)
 

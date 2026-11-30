@@ -22,12 +22,12 @@ import Yoga.Go.HTTP.Om.Route.ParseCookies (class ParseCookies, parseCookies)
 import Yoga.Go.HTTP.Om.Route.ParseHeaders (class ParseHeaders, parseHeaders)
 import Yoga.Go.HTTP.Om.Route.ParsePathParams (class ParsePathParams, parsePathParams)
 import Yoga.Go.HTTP.Om.Route.ParseQueryParams (class ParseQueryParamsFromObject, parseQueryParamsFromObject)
-import Yoga.Go.HTTP.Om.Server (BodyKind, Reply, RequestHandle, Sending, Serving, requestData)
+import Yoga.Go.HTTP.Om.Server (BodyKind, Reply, ReplyBody(..), RequestHandle, Sending, Serving, requestData)
 import Yoga.HTTP.API.Path (class PathPattern, pathPattern)
 import Yoga.HTTP.API.Route.Handler (Request, class DefaultRequestFields, class EncodingBody, class SegmentPathParams, class SegmentQueryParams)
 import Yoga.HTTP.API.Route.RenderMethod (class RenderMethod, renderMethod)
 import Yoga.HTTP.API.Route.Route (Route, class ConvertResponseVariant)
-import Yoga.JSON (write, writeJSON)
+import Yoga.JSON (writeJSON)
 
 -- | Everything a server needs to serve one route.
 type RouteRunner =
@@ -114,6 +114,6 @@ routeRunner sending handler =
   invalidRequest :: Array { field :: String, error :: String } -> Reply
   invalidRequest details =
     { status: 400
-    , headers: Object.singleton "content-type" "application/json; charset=utf-8"
-    , body: Just (write (writeJSON { error: "Invalid request", details }))
+    , headers: Object.empty
+    , body: JSONBody (writeJSON { error: "Invalid request", details })
     }
