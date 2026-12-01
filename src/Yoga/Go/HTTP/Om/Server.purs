@@ -35,12 +35,19 @@ module Yoga.Go.HTTP.Om.Server
   , sendResponseAff
   , sendResponseWithoutBody
   , sendResponseWithoutBodyAff
+  , aroundServing
+  , requestMethod
+  , requestPath
+  , requestHeader
+  , setResponseHeader
+  , responseStatus
   ) where
 
 import Prelude
 
 import Data.Array as Array
 import Data.Either (Either(..), either)
+import Data.Maybe (Maybe(..))
 import Data.Newtype (class Newtype, un)
 import Data.Time.Duration (Milliseconds(..))
 import Data.Tuple.Nested ((/\))
@@ -310,3 +317,50 @@ foreign import bodyImpl :: RequestHandle -> String
 foreign import bodyPresentImpl :: RequestHandle -> Boolean
 foreign import sendResponseImpl :: Int -> Array String -> Array String -> Boolean -> String -> String -> RequestHandle -> Effect Unit
 foreign import sendFailureImpl :: RequestHandle -> Effect Unit
+
+-- | Serve the route through `around`, which gets the request and the route's serving as an `IO`
+-- | that returns once the route has answered, Aff route or not. `around` may answer the request
+-- | itself and never serve it; failing, it answers 500.
+aroundServing :: (RequestHandle -> IO Unit -> IO Unit) -> Serving -> Serving
+aroundServing around serving request finished = do
+  around request servedToTheEnd `catch` \_ -> IO (sendFailureImpl request)
+  IO finished
+  where
+  servedToTheEnd = do
+    answered <- newEmptyMVar
+    serving request (signal answered)
+    takeMVar answered
+
+  signal answered = case putMVar answered unit of
+    IO effect -> effect
+
+-- | `GET`, `POST`, … in upper case.
+requestMethod :: RequestHandle -> String
+requestMethod = requestMethodImpl
+
+foreign import requestMethodImpl :: RequestHandle -> String
+
+-- | The path as the client sent it, without the query.
+requestPath :: RequestHandle -> String
+requestPath = requestPathImpl
+
+foreign import requestPathImpl :: RequestHandle -> String
+
+-- | One header, by its name in any case; several values joined with `, `.
+requestHeader :: String -> RequestHandle -> Maybe String
+requestHeader = requestHeaderImpl Nothing Just
+
+foreign import requestHeaderImpl :: forall r. r -> (String -> r) -> String -> RequestHandle -> r
+
+-- | Add a header to the response, unless the route names the same one. Has no effect once the
+-- | response is sent.
+setResponseHeader :: String -> String -> RequestHandle -> IO Unit
+setResponseHeader name value request = IO (setResponseHeaderImpl name value request)
+
+foreign import setResponseHeaderImpl :: String -> String -> RequestHandle -> Effect Unit
+
+-- | The status the request was answered with, or 0 while it is unanswered.
+responseStatus :: RequestHandle -> IO Int
+responseStatus request = IO (responseStatusImpl request)
+
+foreign import responseStatusImpl :: RequestHandle -> Effect Int

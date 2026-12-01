@@ -23,10 +23,13 @@ import Go.Net.HTTP as HTTP
 import Test.Spec (Spec, around, describe, it)
 import Test.Spec.Assertions (shouldEqual, shouldSatisfy)
 import Yoga.Go.HTTP.Om.API (registerAPI, registerAPIWith)
-import Go.IO (IO, threadDelay, throwIO)
+import Data.Tuple.Nested ((/\))
+import Go.IO (IO, threadDelay, throwIO, toAff)
+import Go.IO.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
+import Yoga.Go.HTTP.Om.Middleware (Middleware(..), answerJSON, withMiddleware)
 import Yoga.Go.HTTP.Om.Route (GET, POST, Handler, Route, handle, handleAff, reject, respond, respondNoContent, respondWith)
 import Yoga.Go.HTTP.OmIO (liftIO)
-import Yoga.Go.HTTP.Om.Server (BodyKind(..), BodyLimit(..), Host(..), Port(..), RequestData, RequestHandle, Server, addRoute, closeAff, createServer, defaultServerOptions, listenAff, requestCookies, requestData, requestPathParams, sendResponse)
+import Yoga.Go.HTTP.Om.Server (BodyKind(..), BodyLimit(..), Host(..), Port(..), RequestData, RequestHandle, Server, addRoute, closeAff, createServer, defaultServerOptions, listenAff, requestCookies, requestData, requestHeader, requestMethod, requestPath, requestPathParams, responseStatus, sendResponse, setResponseHeader)
 import Yoga.HTTP.API.Path (Required, type (/), type (:), type (:?))
 import Yoga.HTTP.API.Route.Encoding (FormData, JSON, PlainText)
 import Yoga.Om (ask)
@@ -109,6 +112,18 @@ type TeamRoute = Route GET
 
 type Member = { id :: Int, name :: String, nickname :: Maybe String }
 
+type TaskRoute = Route POST
+  "tasks"
+  { body :: JSON Task }
+  (created :: { body :: String })
+
+type Task = { title :: String, priority :: Int, steps :: Array { name :: String } }
+
+taskHandler :: Handler TaskRoute ()
+taskHandler = handle do
+  { body } <- ask
+  respond @"created" body.title
+
 type DependencyRoute = Route GET
   "dependency"
   {}
@@ -129,6 +144,7 @@ type API =
   , crash :: CrashRoute
   , slow :: SlowRoute
   , team :: TeamRoute
+  , task :: TaskRoute
   }
 
 type DependencyAPI = { dependency :: DependencyRoute }
@@ -262,6 +278,56 @@ type LateAPI = { late :: LateRoute }
 lateHandler :: Handler LateRoute ()
 lateHandler = handle (respond @"ok" "added while serving")
 
+type GuardedRoute = Route GET
+  ("guarded" / "id" : Int)
+  {}
+  (ok :: { body :: String })
+
+type GuardedAffRoute = Route GET
+  ("guarded" / "aff")
+  {}
+  (ok :: { body :: String })
+
+type GuardedAPI = { guarded :: GuardedRoute, guardedAff :: GuardedAffRoute }
+
+guardedHandler :: Handler GuardedRoute ()
+guardedHandler = handle do
+  { path } <- ask
+  respond @"ok" ("guarded " <> show path.id)
+
+guardedAffHandler :: Handler GuardedAffRoute ()
+guardedAffHandler = handleAff do
+  liftAff (Aff.delay (Milliseconds 20.0))
+  respond @"ok" "guarded aff"
+
+-- | Every response gets the header, the 401s of `requireApiKey` too.
+guardMiddleware :: IORef Int -> IORef (Array String) -> Middleware
+guardMiddleware requests answers = poweredBy <> countRequests requests <> logAnswers answers <> requireApiKey
+
+poweredBy :: Middleware
+poweredBy = Middleware \request serve -> do
+  setResponseHeader "x-powered-by" "googoo" request
+  serve
+
+countRequests :: IORef Int -> Middleware
+countRequests requests = Middleware \_ serve -> do
+  atomicModifyIORef' requests \count -> (count + 1) /\ unit
+  serve
+
+-- | Remembers how each request was answered, once it was.
+logAnswers :: IORef (Array String) -> Middleware
+logAnswers answers = Middleware \request serve -> do
+  serve
+  answeredWith <- responseStatus request
+  atomicModifyIORef' answers \logged -> (logged <> [ line request answeredWith ]) /\ unit
+  where
+  line request answeredWith = requestMethod request <> " " <> requestPath request <> " " <> show answeredWith
+
+requireApiKey :: Middleware
+requireApiKey = Middleware \request serve ->
+  if requestHeader "X-Api-Key" request == Just "secret" then serve
+  else answerJSON 401 { error: "unauthorized" } request
+
 -- | Answers with the parts of the request it was given, one per line.
 answerWithParts :: RequestHandle -> IO Unit
 answerWithParts request = sendResponse 200 Object.empty (unsafeToForeign (describeParts (requestData request))) request
@@ -280,7 +346,7 @@ describeParts { pathParams, query, headers, cookies } = String.joinWith "\n"
   , "cookies " <> show (Object.lookup "session" cookies)
   ]
 
-type Fixture = { baseUrl :: String, server :: Server }
+type Fixture = { baseUrl :: String, server :: Server, requests :: IORef Int, answers :: IORef (Array String) }
 
 withServer :: forall a. (Fixture -> Aff a) -> Aff a
 withServer test = bracket acquire (closeAff <<< _.server) (test <<< _.fixture)
@@ -303,6 +369,7 @@ withServer test = bracket acquire (closeAff <<< _.server) (test <<< _.fixture)
         , crash: crashHandler
         , slow: slowHandler
         , team: teamHandler
+        , task: taskHandler
         }
         value
       pure value
@@ -311,8 +378,12 @@ withServer test = bracket acquire (closeAff <<< _.server) (test <<< _.fixture)
     liftEffect (registerAPIWith @DependencyAPI { prefix: "deps" } { dependency: dependencyHandler } server)
     liftEffect (registerAPI @AffAPI { affUser: affUserHandler, affSlow: affSlowHandler, affCrash: affCrashHandler } server)
     liftEffect (registerAPIWith @AffDependencyAPI { prefix: "aff" } { affDependency: affDependencyHandler } server)
+    requests <- newIORef 0 # toAff
+    answers <- newIORef [] # toAff
+    let guarded = withMiddleware (guardMiddleware requests answers) { guarded: guardedHandler, guardedAff: guardedAffHandler }
+    registerAPI @GuardedAPI guarded server # liftEffect
     address <- listenAff { host: Host "127.0.0.1", port: Port 0 } server
-    pure { server, fixture: { baseUrl: "http://127.0.0.1:" <> show (un Port address.port), server } }
+    pure { server, fixture: { baseUrl: "http://127.0.0.1:" <> show (un Port address.port), server, requests, answers } }
 
 addLateRoute :: Fixture -> Aff Unit
 addLateRoute fixture = registerAPI @LateAPI { late: lateHandler } fixture.server # liftEffect
@@ -327,6 +398,9 @@ send :: Fixture -> String -> String -> Array Header -> String -> Aff ClientRespo
 send fixture method route headers body = do
   let request = (HTTP.clientRequest (Method method) (URL (fixture.baseUrl <> route))) { headers = headers, body = body }
   HTTP.send request >>= either (liftEffect <<< throw <<< show) pure
+
+apiKey :: String -> Header
+apiKey value = { name: HeaderName "x-api-key", value: HeaderValue value }
 
 contentType :: String -> Header
 contentType value = { name: HeaderName "Content-Type", value: HeaderValue value }
@@ -455,6 +529,34 @@ spec = around withServer
           bodies `shouldEqual` map show (Array.range 1 20)
           (diff finished started :: Milliseconds) `shouldSatisfy` (_ < Milliseconds 1000.0)
 
+      describe "middleware" do
+        it "serves a request that passes every middleware" \fixture -> do
+          response <- send fixture "GET" "/guarded/7" [ apiKey "secret" ] ""
+          status response `shouldEqual` 200
+          HTTP.responseBody response `shouldEqual` "guarded 7"
+          HTTP.responseHeader (HeaderName "x-powered-by") response `shouldEqual` Just (HeaderValue "googoo")
+
+        it "answers 401 from the middleware without serving the route" \fixture -> do
+          response <- get fixture "/guarded/7"
+          status response `shouldEqual` 401
+          HTTP.responseBody response `shouldEqual` "{\"error\":\"unauthorized\"}"
+          HTTP.responseHeader (HeaderName "x-powered-by") response `shouldEqual` Just (HeaderValue "googoo")
+
+        it "counts and logs the answers of IO and Aff routes once they are sent" \fixture -> do
+          _ <- send fixture "GET" "/guarded/1" [ apiKey "secret" ] ""
+          _ <- get fixture "/guarded/2"
+          _ <- send fixture "GET" "/guarded/aff" [ apiKey "secret" ] ""
+          requests <- readIORef fixture.requests # toAff
+          answers <- readIORef fixture.answers # toAff
+          requests `shouldEqual` 3
+          answers `shouldEqual` [ "GET /guarded/1 200", "GET /guarded/2 401", "GET /guarded/aff 200" ]
+
+        it "leaves routes registered without it alone" \fixture -> do
+          response <- get fixture "/users/42"
+          requests <- readIORef fixture.requests # toAff
+          HTTP.responseHeader (HeaderName "x-powered-by") response `shouldEqual` Nothing
+          requests `shouldEqual` 0
+
       describe "low-level routes" do
         it "reads every part of the request with requestData" \fixture -> do
           response <- send fixture "GET" "/parts/7?b=2&a=1" [ { name: HeaderName "cookie", value: HeaderValue "session=s%201" } ] ""
@@ -483,6 +585,15 @@ spec = around withServer
           status invalidJson `shouldEqual` 400
           status missingBody `shouldEqual` 400
           HTTP.responseBody invalidPath `shouldEqual` "{\"error\":\"Invalid request\",\"details\":[{\"field\":\"path\",\"error\":\"Invalid path parameter 'id': Expected an integer but got: not-an-int\"}]}"
+
+        it "names each body field that didn't decode by its JSON path" \fixture -> do
+          response <- post fixture "/tasks" "{\"title\":\"ship\",\"steps\":[{\"name\":\"a\"},{},{\"name\":3}]}" [ contentType "application/json" ]
+          status response `shouldEqual` 400
+          HTTP.responseBody response `shouldEqual` "{\"error\":\"Invalid request\",\"details\":[{\"field\":\"body.priority\",\"error\":\"expected Int, got undefined\"},{\"field\":\"body.steps[1].name\",\"error\":\"expected String, got undefined\"},{\"field\":\"body.steps[2].name\",\"error\":\"expected String, got number\"}]}"
+
+        it "says why a body isn't JSON" \fixture -> do
+          response <- post fixture "/users" "{bad" [ contentType "application/json" ]
+          HTTP.responseBody response `shouldEqual` "{\"error\":\"Invalid request\",\"details\":[{\"field\":\"body\",\"error\":\"Invalid JSON at offset 1\"}]}"
 
         it "rejects unsupported request media types" \fixture -> do
           response <- post fixture "/users" "{\"name\":\"Ada\"}" [ contentType "text/plain" ]

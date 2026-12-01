@@ -77,6 +77,7 @@ type handle struct {
 	lock       sync.Mutex // guards query, headers, cookies, finished and wake
 	wake       chan struct{}
 	sent       atomic.Bool
+	status     int // written by whoever wins sent, read once the handler finished
 	finished   bool
 }
 
@@ -280,6 +281,7 @@ func SendResponseImpl(status int, names []string, values []string, hasBody bool,
 	if !h.sent.CompareAndSwap(false, true) {
 		return
 	}
+	h.status = status
 	header := h.writer.Header()
 	typed := false
 	for index, name := range names {
@@ -303,6 +305,7 @@ func SendResponseImpl(status int, names []string, values []string, hasBody bool,
 // SendFailureImpl answers 500 unless a response was already sent.
 func SendFailureImpl(h *handle) {
 	if h.sent.CompareAndSwap(false, true) {
+		h.status = http.StatusInternalServerError
 		plain(h.writer, http.StatusInternalServerError, "Internal Server Error")
 	}
 }
@@ -568,3 +571,25 @@ func plain(writer http.ResponseWriter, status int, message string) {
 func milliseconds(value float64) time.Duration {
 	return time.Duration(value * float64(time.Millisecond))
 }
+
+func RequestMethodImpl(h *handle) string { return h.request.Method }
+
+func RequestPathImpl(h *handle) string { return h.request.URL.Path }
+
+func RequestHeaderImpl[R any](nothing R, just func(string) R, name string, h *handle) R {
+	values := h.request.Header.Values(name)
+	if len(values) == 0 {
+		if strings.EqualFold(name, "host") {
+			return just(h.request.Host)
+		}
+		return nothing
+	}
+	return just(strings.Join(values, ", "))
+}
+
+// SetResponseHeaderImpl adds a header the route's own headers may still replace.
+func SetResponseHeaderImpl(name string, value string, h *handle) {
+	h.writer.Header().Set(name, value)
+}
+
+func ResponseStatusImpl(h *handle) int { return h.status }

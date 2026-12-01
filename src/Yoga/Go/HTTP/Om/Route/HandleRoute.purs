@@ -9,7 +9,7 @@ import Prelude
 import Data.Array as Array
 import Data.Array.NonEmpty as NEA
 import Data.Either (Either(..), blush)
-import Data.Foldable (foldMap)
+import Data.Foldable (fold, foldMap)
 import Data.String as String
 import Data.Variant (Variant)
 import Foreign.Object (Object)
@@ -17,6 +17,7 @@ import Foreign.Object as Object
 import Prim.Row as Row
 import Type.Proxy (Proxy(..))
 import Yoga.Go.HTTP.Om.Route.HandleResponse (class HandleResponse, handleResponse)
+import Yoga.Go.HTTP.Om.Route.InvalidField (InvalidField)
 import Yoga.Go.HTTP.Om.Route.ParseBody (class ParseBody, parseBody, requestBodyKind)
 import Yoga.Go.HTTP.Om.Route.ParseCookies (class ParseCookies, parseCookies)
 import Yoga.Go.HTTP.Om.Route.ParseHeaders (class ParseHeaders, parseHeaders)
@@ -106,7 +107,7 @@ routeRunner sending handler =
     , queryResult # blush # foldMap (map (tagField "query"))
     , headersResult # blush # foldMap (NEA.toArray >>> map (show >>> tagField "headers"))
     , cookiesResult # blush # foldMap (NEA.toArray >>> map (show >>> tagField "cookies"))
-    , bodyResult # blush # foldMap (pure >>> map (tagField "body"))
+    , bodyResult # blush # fold
     ]
 
   -- A part of the request the route's type names no field of is never collected.
@@ -117,7 +118,7 @@ routeRunner sending handler =
 
   tagField field error = { field, error }
 
-  invalidRequest :: Array { field :: String, error :: String } -> Reply
+  invalidRequest :: Array InvalidField -> Reply
   invalidRequest details =
     { status: 400
     , headers: Object.empty

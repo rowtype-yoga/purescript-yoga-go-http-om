@@ -96,6 +96,49 @@ greet = handle do
 registerAPIWith @API { prefix: "hi" } { greet } server
 ```
 
+## Bodies that don't decode
+
+A 400 names every field that didn't decode, by its path in the body:
+
+```
+$ curl localhost:8080/tasks -H 'content-type: application/json' -d '{"title":"ship","steps":[{},{"name":3}]}'
+{"error":"Invalid request","details":[{"field":"body.priority","error":"expected Int, got undefined"},{"field":"body.steps[0].name","error":"expected String, got undefined"},{"field":"body.steps[1].name","error":"expected String, got number"}]}
+```
+
+## Middleware
+
+A `Middleware` gets the request and `serve`, which runs the route and comes back once it has
+answered, for `handle` and `handleAff` routes alike. Skip `serve` to answer yourself. `<>` stacks
+them, outermost first, and `withMiddleware` wraps a record of handlers: your whole API, or just the
+group you register with it.
+
+```purescript
+import Go.IO.IORef (IORef, atomicModifyIORef')
+import Yoga.Go.HTTP.Om (Middleware(..), answerJSON, requestHeader, setResponseHeader, withMiddleware)
+
+poweredBy :: Middleware
+poweredBy = Middleware \request serve -> do
+  setResponseHeader "x-powered-by" "googoo" request
+  serve
+
+countRequests :: IORef Int -> Middleware
+countRequests requests = Middleware \_ serve -> do
+  atomicModifyIORef' requests \count -> (count + 1) /\ unit
+  serve
+
+requireApiKey :: Middleware
+requireApiKey = Middleware \request serve ->
+  if requestHeader "x-api-key" request == Just "secret" then serve
+  else answerJSON 401 { error: "unauthorized" } request
+
+registerAPI @API (withMiddleware (poweredBy <> countRequests requests <> requireApiKey) { getUser }) server
+```
+
+Every response gets `x-powered-by`, the 401s too, as `poweredBy` is outermost. Code after `serve`
+runs once the response is out, so timing a route is two `now`s around it, and `responseStatus`
+tells you what it answered. `requestMethod` and `requestPath` are there for your logs. Routes you
+register without middleware don't pay for it.
+
 ## Handlers run at the same time
 
 Go serves every request on its own goroutine. Handlers run in `IO`, so as long as your program
