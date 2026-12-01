@@ -11,7 +11,7 @@ module Yoga.Go.HTTP.Om
   ) where
 
 import Yoga.Go.HTTP.Om.API (registerAPI, registerAPILayer, registerAPIWith)
-import Yoga.Go.HTTP.Om.Middleware (Middleware(..), answerJSON, aroundHandler, withMiddleware)
+import Yoga.Go.HTTP.Om.Middleware (Middleware(..), answerJSON, aroundHandler, useMiddleware, withMiddleware)
 import Yoga.Go.HTTP.Om.Route (Handler(..), handle, handleAff, mapReject, reject, rejectWith, respond, respondNoContent, respondNotModified, respondWith)
 import Yoga.Go.HTTP.Om.Server (BodyKind(..), BodyLimit(..), BoundAddress, Host(..), ListenOptions, Port(..), RequestData, RequestHandle, Server, ServerOptions, addRoute, addRouteAff, close, closeAff, createServer, defaultServerOptions, listen, listenAff, requestData, requestHeader, requestMethod, requestPath, responseStatus, setResponseHeader, sendResponse, sendResponseAff, sendResponseWithoutBody, sendResponseWithoutBodyAff)
 import Yoga.Go.HTTP.Om.Server.Layer (BoundAddressL, ServerL, listenLayer, serverLayer)

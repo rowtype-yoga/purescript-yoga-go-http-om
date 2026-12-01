@@ -4,6 +4,7 @@ import Prelude
 
 import Data.Array as Array
 import Data.Either (either)
+import Data.Traversable (sequence)
 import Data.Maybe (Maybe(..))
 import Data.Newtype (un)
 import Foreign (unsafeToForeign)
@@ -26,7 +27,7 @@ import Yoga.Go.HTTP.Om.API (registerAPI, registerAPIWith)
 import Data.Tuple.Nested ((/\))
 import Go.IO (IO, threadDelay, throwIO, toAff)
 import Go.IO.IORef (IORef, atomicModifyIORef', newIORef, readIORef)
-import Yoga.Go.HTTP.Om.Middleware (Middleware(..), answerJSON, withMiddleware)
+import Yoga.Go.HTTP.Om.Middleware (Middleware(..), answerJSON, useMiddleware, withMiddleware)
 import Yoga.Go.HTTP.Om.Route (GET, POST, Handler, Route, handle, handleAff, reject, respond, respondNoContent, respondWith)
 import Yoga.Go.HTTP.OmIO (liftIO)
 import Yoga.Go.HTTP.Om.Server (BodyKind(..), BodyLimit(..), Host(..), Port(..), RequestData, RequestHandle, Server, addRoute, closeAff, createServer, defaultServerOptions, listenAff, requestCookies, requestData, requestHeader, requestMethod, requestPath, requestPathParams, responseStatus, sendResponse, setResponseHeader)
@@ -385,6 +386,24 @@ withServer test = bracket acquire (closeAff <<< _.server) (test <<< _.fixture)
     address <- listenAff { host: Host "127.0.0.1", port: Port 0 } server
     pure { server, fixture: { baseUrl: "http://127.0.0.1:" <> show (un Port address.port), server, requests, answers } }
 
+-- | A server with only the user routes, whose every request goes through the middleware.
+withServerUsing :: forall a. Middleware -> (Fixture -> Aff a) -> Aff a
+withServerUsing middleware test = bracket acquire (closeAff <<< _.server) test
+  where
+  acquire = do
+    server <- createServer (defaultServerOptions { maxBodyBytes = BodyLimit 1024 }) # liftEffect
+    registerAPI @UserAPI { getUser: getUserHandler, createUser: createUserHandler } server # liftEffect
+    useMiddleware middleware server # liftEffect
+    address <- listenAff { host: Host "127.0.0.1", port: Port 0 } server
+    requests <- newIORef 0 # toAff
+    answers <- newIORef [] # toAff
+    pure { baseUrl: "http://127.0.0.1:" <> show (un Port address.port), server, requests, answers }
+
+type UserAPI = { getUser :: GetUserRoute, createUser :: CreateUserRoute }
+
+poweredByHeader :: ClientResponse -> Maybe HeaderValue
+poweredByHeader = HTTP.responseHeader (HeaderName "x-powered-by")
+
 addLateRoute :: Fixture -> Aff Unit
 addLateRoute fixture = registerAPI @LateAPI { late: lateHandler } fixture.server # liftEffect
 
@@ -556,6 +575,21 @@ spec = around withServer
           requests <- readIORef fixture.requests # toAff
           HTTP.responseHeader (HeaderName "x-powered-by") response `shouldEqual` Nothing
           requests `shouldEqual` 0
+
+        it "runs middleware for the whole server around the answers the server gives itself" \_ -> do
+          answers <- newIORef [] # toAff
+          withServerUsing (poweredBy <> logAnswers answers) \everywhere -> do
+            responses <- sequence
+              [ get everywhere "/nowhere"
+              , send everywhere "DELETE" "/users" [] ""
+              , post everywhere "/users" (String.joinWith "" (Array.replicate 2000 "x")) [ contentType "application/json" ]
+              , post everywhere "/users" "{}" [ contentType "text/plain" ]
+              , post everywhere "/users" "{\"name\":\"Ada\"}" [ contentType "application/json" ]
+              ]
+            map status responses `shouldEqual` [ 404, 405, 413, 415, 201 ]
+            map poweredByHeader responses `shouldEqual` Array.replicate 5 (Just (HeaderValue "googoo"))
+          logged <- readIORef answers # toAff
+          logged `shouldEqual` [ "GET /nowhere 404", "DELETE /users 405", "POST /users 413", "POST /users 415", "POST /users 201" ]
 
       describe "low-level routes" do
         it "reads every part of the request with requestData" \fixture -> do

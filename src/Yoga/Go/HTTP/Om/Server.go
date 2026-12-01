@@ -43,6 +43,7 @@ type server struct {
 	freshLock      sync.Mutex
 	fresh          map[net.Conn]struct{}
 	closing        bool
+	around         atomic.Pointer[func(*handle) func(func())]
 }
 
 type route struct {
@@ -64,21 +65,23 @@ type segment struct {
 // handle holds what every route needs and reads the rest of the request (query, headers,
 // cookies) only when the route asks, so a request costs what its route reads.
 type handle struct {
-	writer     http.ResponseWriter
-	request    *http.Request
-	route      *route
-	pathValues []string
-	pathStore  [2]string
-	body       string
-	form       *repeated
-	query      *repeated
-	headers    *pairs
-	cookies    *pairs
-	lock       sync.Mutex // guards query, headers, cookies, finished and wake
-	wake       chan struct{}
-	sent       atomic.Bool
-	status     int // written by whoever wins sent, read once the handler finished
-	finished   bool
+	writer        http.ResponseWriter
+	request       *http.Request
+	route         *route
+	pathValues    []string
+	pathStore     [2]string
+	body          string
+	form          *repeated
+	query         *repeated
+	headers       *pairs
+	cookies       *pairs
+	lock          sync.Mutex // guards query, headers, cookies, finished and wake
+	wake          chan struct{}
+	sent          atomic.Bool
+	status        int // written by whoever wins sent, read once the handler finished
+	finished      bool
+	refusal       string // the message of a refusal, when refusalStatus is set
+	refusalStatus int
 }
 
 // repeated is a query or form: sorted names, each with all its values.
@@ -197,7 +200,12 @@ func (s *server) closeFresh() {
 	s.fresh = nil
 }
 
-func PathNamesImpl(h *handle) []string     { return h.route.captures }
+func PathNamesImpl(h *handle) []string {
+	if h.route == nil {
+		return nil
+	}
+	return h.route.captures
+}
 func PathValuesImpl(h *handle) []string    { return h.pathValues }
 func QueryNamesImpl(h *handle) []string    { return h.queryParts().names }
 func QueryValuesImpl(h *handle) [][]string { return h.queryParts().values }
@@ -207,9 +215,14 @@ func CookieNamesImpl(h *handle) []string   { return h.cookieParts().names }
 func CookieValuesImpl(h *handle) []string  { return h.cookieParts().values }
 func FormNamesImpl(h *handle) []string     { return h.formParts().names }
 func FormValuesImpl(h *handle) [][]string  { return h.formParts().values }
-func BodyKindImpl(h *handle) string        { return h.route.bodyKind }
-func BodyImpl(h *handle) string            { return h.body }
-func BodyPresentImpl(h *handle) bool       { return h.body != "" }
+func BodyKindImpl(h *handle) string {
+	if h.route == nil {
+		return "none"
+	}
+	return h.route.bodyKind
+}
+func BodyImpl(h *handle) string      { return h.body }
+func BodyPresentImpl(h *handle) bool { return h.body != "" }
 
 // queryParts, headerParts and cookieParts read their part of the request the first time a route
 // asks for it.
@@ -311,34 +324,66 @@ func SendFailureImpl(h *handle) {
 }
 
 func (s *server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	var segments [stackSegments]string
-	path, err := decodePath(request.URL.EscapedPath(), segments[:0])
-	if err != nil {
-		plain(writer, http.StatusBadRequest, "Malformed percent-encoding in request path")
-		return
+	h := &handle{writer: writer, request: request}
+	s.prepare(h)
+	if around := s.around.Load(); around != nil {
+		(*around)(h)(h.finish)
+	} else {
+		ServeRouteImpl(h, h.finish)
 	}
-	routes := s.table()
-	selected, known := selectRoute(routes, path, strings.ToUpper(request.Method))
-	if selected == nil {
-		if !known {
-			plain(writer, http.StatusNotFound, "Not Found")
-			return
-		}
-		writer.Header().Set("Allow", allowed(routes, path))
-		plain(writer, http.StatusMethodNotAllowed, "Method Not Allowed")
-		return
-	}
-	h := &handle{writer: writer, request: request, route: selected}
-	h.pathValues = captured(selected, path, h.pathStore[:0])
-	if status, message := s.readBody(selected.bodyKind, request, h); status != 0 {
-		plain(writer, status, message)
-		return
-	}
-	selected.handler(h)(h.finish)
 	h.awaitFinish()
 	if h.sent.CompareAndSwap(false, true) {
 		plain(writer, http.StatusInternalServerError, "Internal Server Error")
 	}
+}
+
+// prepare finds the request's route and reads its body, or notes how the server refuses it.
+func (s *server) prepare(h *handle) {
+	var segments [stackSegments]string
+	path, err := decodePath(h.request.URL.EscapedPath(), segments[:0])
+	if err != nil {
+		h.refuse(http.StatusBadRequest, "Malformed percent-encoding in request path")
+		return
+	}
+	routes := s.table()
+	selected, known := selectRoute(routes, path, strings.ToUpper(h.request.Method))
+	if selected == nil {
+		if !known {
+			h.refuse(http.StatusNotFound, "Not Found")
+			return
+		}
+		h.writer.Header().Set("Allow", allowed(routes, path))
+		h.refuse(http.StatusMethodNotAllowed, "Method Not Allowed")
+		return
+	}
+	h.route = selected
+	h.pathValues = captured(selected, path, h.pathStore[:0])
+	if status, message := s.readBody(selected.bodyKind, h.request, h); status != 0 {
+		h.refuse(status, message)
+	}
+}
+
+func (h *handle) refuse(status int, message string) {
+	h.refusalStatus = status
+	h.refusal = message
+}
+
+// ServeRouteImpl runs the request's route, or answers with the server's refusal.
+func ServeRouteImpl(h *handle, finished func()) {
+	if h.refusalStatus == 0 {
+		h.route.handler(h)(finished)
+		return
+	}
+	if h.sent.CompareAndSwap(false, true) {
+		h.status = h.refusalStatus
+		plain(h.writer, h.refusalStatus, h.refusal)
+	}
+	finished()
+}
+
+// SetAroundImpl makes every request, the refused ones too, go through around.
+func SetAroundImpl(around func(*handle) func(func()), s *server) {
+	s.around.Store(&around)
 }
 
 func (s *server) table() []route {

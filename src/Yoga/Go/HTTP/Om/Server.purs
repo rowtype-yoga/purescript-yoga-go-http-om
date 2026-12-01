@@ -36,6 +36,7 @@ module Yoga.Go.HTTP.Om.Server
   , sendResponseWithoutBody
   , sendResponseWithoutBodyAff
   , aroundServing
+  , aroundEveryRequest
   , requestMethod
   , requestPath
   , requestHeader
@@ -364,3 +365,13 @@ responseStatus :: RequestHandle -> IO Int
 responseStatus request = IO (responseStatusImpl request)
 
 foreign import responseStatusImpl :: RequestHandle -> Effect Int
+
+-- | Serve every request through `around`, also the ones the server answers itself: no route for
+-- | the path (404), none for the method (405), a body too large (413) or of the wrong type (415).
+aroundEveryRequest :: (RequestHandle -> IO Unit -> IO Unit) -> Server -> Effect Unit
+aroundEveryRequest around = setAroundImpl (aroundServing around servingTheRoute)
+  where
+  servingTheRoute request finished = IO (serveRouteImpl request finished)
+
+foreign import setAroundImpl :: Serving -> Server -> Effect Unit
+foreign import serveRouteImpl :: RequestHandle -> Effect Unit -> Effect Unit

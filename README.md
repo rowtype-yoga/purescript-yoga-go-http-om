@@ -139,6 +139,15 @@ runs once the response is out, so timing a route is two `now`s around it, and `r
 tells you what it answered. `requestMethod` and `requestPath` are there for your logs. Routes you
 register without middleware don't pay for it.
 
+`withMiddleware` only sees requests that reached one of its routes. For logs, CORS and the like you
+want every request, including the ones the server turns away itself: no such path (404), wrong
+method (405), body too large (413) or of the wrong type (415). Hand the middleware to the server
+before `listen`:
+
+```purescript
+useMiddleware (poweredBy <> logRequests) server
+```
+
 ## Handlers run at the same time
 
 Go serves every request on its own goroutine. Handlers run in `IO`, so as long as your program
