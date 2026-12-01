@@ -18,6 +18,7 @@ import Prim.RowList (class RowToList, RowList)
 import Prim.RowList as RL
 import Record as Record
 import Type.Proxy (Proxy(..))
+import Yoga.Go.HTTP.Om.Route.ReadsFields (class ReadsFields, class ReadsFieldsRL)
 import Yoga.HTTP.API.Route.HeaderError (HeaderError(..))
 import Yoga.HTTP.API.Route.HeaderValue (class HeaderValue, parseHeader)
 
@@ -33,10 +34,10 @@ import Yoga.HTTP.API.Route.HeaderValue (class HeaderValue, parseHeader)
 -- |   parseHeaders (Proxy :: Proxy (auth :: String)) obj
 -- |     -- Left (NEA.singleton (MissingHeader "auth"))  if missing
 -- |     -- Right { auth: "Bearer token" }  if present
-class ParseHeaders (headers :: Row Type) where
+class ReadsFields headers <= ParseHeaders (headers :: Row Type) where
   parseHeaders :: Proxy headers -> FObject.Object String -> Either (NonEmptyArray HeaderError) (Record headers)
 
-instance (RowToList headers rl, ParseHeadersRL rl headers) => ParseHeaders headers where
+instance (RowToList headers rl, ParseHeadersRL rl headers, ReadsFieldsRL rl) => ParseHeaders headers where
   parseHeaders _ = parseHeadersRL (Proxy :: Proxy rl)
 
 -- | Helper class using RowList to accumulate errors

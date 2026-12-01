@@ -17,12 +17,13 @@ import Prim.RowList (class RowToList, RowList)
 import Prim.RowList as RL
 import Record as Record
 import Type.Proxy (Proxy(..))
+import Yoga.Go.HTTP.Om.Route.ReadsFields (class ReadsFields, class ReadsFieldsRL)
 import Yoga.HTTP.API.Path (class ParseParam, parseParam)
 
-class ParsePathParams (params :: Row Type) where
+class ReadsFields params <= ParsePathParams (params :: Row Type) where
   parsePathParams :: Proxy params -> Object String -> Either (Array String) (Record params)
 
-instance (RowToList params rl, ParsePathParamsRL rl params) => ParsePathParams params where
+instance (RowToList params rl, ParsePathParamsRL rl params, ReadsFieldsRL rl) => ParsePathParams params where
   parsePathParams _ = parsePathParamsRL (Proxy :: Proxy rl)
 
 class ParsePathParamsRL (rl :: RowList Type) (params :: Row Type) | rl -> params where

@@ -6,6 +6,8 @@ import Data.Array as Array
 import Data.Either (either)
 import Data.Maybe (Maybe(..))
 import Data.Newtype (un)
+import Foreign (unsafeToForeign)
+import Foreign.Object as Object
 import Data.String as String
 import Control.Parallel (parSequence_, parTraverse)
 import Data.DateTime.Instant (diff)
@@ -24,7 +26,7 @@ import Yoga.Go.HTTP.Om.API (registerAPI, registerAPIWith)
 import Go.IO (IO, threadDelay, throwIO)
 import Yoga.Go.HTTP.Om.Route (GET, POST, Handler, Route, handle, handleAff, reject, respond, respondNoContent, respondWith)
 import Yoga.Go.HTTP.OmIO (liftIO)
-import Yoga.Go.HTTP.Om.Server (BodyLimit(..), Host(..), Port(..), Server, closeAff, createServer, defaultServerOptions, listenAff)
+import Yoga.Go.HTTP.Om.Server (BodyKind(..), BodyLimit(..), Host(..), Port(..), RequestData, RequestHandle, Server, addRoute, closeAff, createServer, defaultServerOptions, listenAff, requestCookies, requestData, requestPathParams, sendResponse)
 import Yoga.HTTP.API.Path (Required, type (/), type (:), type (:?))
 import Yoga.HTTP.API.Route.Encoding (FormData, JSON, PlainText)
 import Yoga.Om (ask)
@@ -260,6 +262,24 @@ type LateAPI = { late :: LateRoute }
 lateHandler :: Handler LateRoute ()
 lateHandler = handle (respond @"ok" "added while serving")
 
+-- | Answers with the parts of the request it was given, one per line.
+answerWithParts :: RequestHandle -> IO Unit
+answerWithParts request = sendResponse 200 Object.empty (unsafeToForeign (describeParts (requestData request))) request
+
+-- | Answers with the path capture and the session cookie, read one part at a time.
+answerWithCookie :: RequestHandle -> IO Unit
+answerWithCookie request = sendResponse 200 Object.empty (unsafeToForeign answer) request
+  where
+  answer = show (Object.lookup "id" (requestPathParams request)) <> " " <> show (Object.lookup "session" (requestCookies request))
+
+describeParts :: RequestData -> String
+describeParts { pathParams, query, headers, cookies } = String.joinWith "\n"
+  [ "path " <> show (Object.lookup "id" pathParams)
+  , "query " <> show (Object.keys query)
+  , "host " <> show (Object.member "host" headers)
+  , "cookies " <> show (Object.lookup "session" cookies)
+  ]
+
 type Fixture = { baseUrl :: String, server :: Server }
 
 withServer :: forall a. (Fixture -> Aff a) -> Aff a
@@ -286,6 +306,8 @@ withServer test = bracket acquire (closeAff <<< _.server) (test <<< _.fixture)
         }
         value
       pure value
+    liftEffect (addRoute "GET" "/parts/:id" NoRequestBody answerWithParts server)
+    liftEffect (addRoute "GET" "/cookie/:id" NoRequestBody answerWithCookie server)
     liftEffect (registerAPIWith @DependencyAPI { prefix: "deps" } { dependency: dependencyHandler } server)
     liftEffect (registerAPI @AffAPI { affUser: affUserHandler, affSlow: affSlowHandler, affCrash: affCrashHandler } server)
     liftEffect (registerAPIWith @AffDependencyAPI { prefix: "aff" } { affDependency: affDependencyHandler } server)
@@ -432,6 +454,15 @@ spec = around withServer
           finished <- liftEffect now
           bodies `shouldEqual` map show (Array.range 1 20)
           (diff finished started :: Milliseconds) `shouldSatisfy` (_ < Milliseconds 1000.0)
+
+      describe "low-level routes" do
+        it "reads every part of the request with requestData" \fixture -> do
+          response <- send fixture "GET" "/parts/7?b=2&a=1" [ { name: HeaderName "cookie", value: HeaderValue "session=s%201" } ] ""
+          HTTP.responseBody response `shouldEqual` "path (Just \"7\")\nquery [\"a\",\"b\"]\nhost true\ncookies (Just \"s 1\")"
+
+        it "reads one part of the request at a time" \fixture -> do
+          response <- send fixture "GET" "/cookie/7" [ { name: HeaderName "cookie", value: HeaderValue "a=1; session=s%201" } ] ""
+          HTTP.responseBody response `shouldEqual` "(Just \"7\") (Just \"s 1\")"
 
       describe "protocol failures" do
         it "returns 404 for unknown paths" \fixture -> do

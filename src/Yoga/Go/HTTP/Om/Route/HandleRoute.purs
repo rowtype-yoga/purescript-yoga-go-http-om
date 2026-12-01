@@ -10,9 +10,9 @@ import Data.Array as Array
 import Data.Array.NonEmpty as NEA
 import Data.Either (Either(..), blush)
 import Data.Foldable (foldMap)
-import Data.Maybe (Maybe(..))
 import Data.String as String
 import Data.Variant (Variant)
+import Foreign.Object (Object)
 import Foreign.Object as Object
 import Prim.Row as Row
 import Type.Proxy (Proxy(..))
@@ -22,7 +22,8 @@ import Yoga.Go.HTTP.Om.Route.ParseCookies (class ParseCookies, parseCookies)
 import Yoga.Go.HTTP.Om.Route.ParseHeaders (class ParseHeaders, parseHeaders)
 import Yoga.Go.HTTP.Om.Route.ParsePathParams (class ParsePathParams, parsePathParams)
 import Yoga.Go.HTTP.Om.Route.ParseQueryParams (class ParseQueryParamsFromObject, parseQueryParamsFromObject)
-import Yoga.Go.HTTP.Om.Server (BodyKind, Reply, ReplyBody(..), RequestHandle, Sending, Serving, requestData)
+import Yoga.Go.HTTP.Om.Route.ReadsFields (class ReadsFields, readsFields)
+import Yoga.Go.HTTP.Om.Server (BodyKind, Reply, ReplyBody(..), RequestHandle, Sending, Serving, requestBody, requestBodyPresent, requestCookies, requestHeaders, requestPathParams, requestQuery)
 import Yoga.HTTP.API.Path (class PathPattern, pathPattern)
 import Yoga.HTTP.API.Route.Handler (Request, class DefaultRequestFields, class EncodingBody, class SegmentPathParams, class SegmentQueryParams)
 import Yoga.HTTP.API.Route.RenderMethod (class RenderMethod, renderMethod)
@@ -90,24 +91,29 @@ routeRunner sending handler =
       sending.reply (handleResponse (Proxy :: Proxy respVariant) result) request
 
   decoded request = do
-    let { pathParams, query, headers, cookies, bodyPresent, body: rawBody } = requestData request
-    let pathResult = parsePathParams (Proxy :: Proxy pathParams) pathParams
-    let queryResult = parseQueryParamsFromObject (Proxy :: Proxy queryParams) query
-    let headersResult = parseHeaders (Proxy :: Proxy fullHeaders) headers
-    let cookiesResult = parseCookies (Proxy :: Proxy fullCookies) cookies
-    let bodyResult = parseBody (Proxy :: Proxy fullEncoding) bodyPresent rawBody
-    let
-      errors = Array.concat
-        [ pathResult # blush # foldMap (map (tagField "path"))
-        , queryResult # blush # foldMap (map (tagField "query"))
-        , headersResult # blush # foldMap (NEA.toArray >>> map (show >>> tagField "headers"))
-        , cookiesResult # blush # foldMap (NEA.toArray >>> map (show >>> tagField "cookies"))
-        , bodyResult # blush # foldMap (pure >>> map (tagField "body"))
-        ]
-    case NEA.fromArray errors, pathResult, queryResult, headersResult, cookiesResult, bodyResult of
-      Nothing, Right path, Right parsedQuery, Right parsedHeaders, Right parsedCookies, Right body ->
+    let pathResult = parsePathParams (Proxy :: Proxy pathParams) (readPart @pathParams requestPathParams request)
+    let queryResult = parseQueryParamsFromObject (Proxy :: Proxy queryParams) (readPart @queryParams requestQuery request)
+    let headersResult = parseHeaders (Proxy :: Proxy fullHeaders) (readPart @fullHeaders requestHeaders request)
+    let cookiesResult = parseCookies (Proxy :: Proxy fullCookies) (readPart @fullCookies requestCookies request)
+    let bodyResult = parseBody (Proxy :: Proxy fullEncoding) (requestBodyPresent request) (requestBody request)
+    case pathResult, queryResult, headersResult, cookiesResult, bodyResult of
+      Right path, Right parsedQuery, Right parsedHeaders, Right parsedCookies, Right body ->
         Right { path, query: parsedQuery, headers: parsedHeaders, cookies: parsedCookies, body }
-      _, _, _, _, _, _ -> Left (invalidRequest errors)
+      _, _, _, _, _ -> Left (invalidRequest (parseErrors pathResult queryResult headersResult cookiesResult bodyResult))
+
+  parseErrors pathResult queryResult headersResult cookiesResult bodyResult = Array.concat
+    [ pathResult # blush # foldMap (map (tagField "path"))
+    , queryResult # blush # foldMap (map (tagField "query"))
+    , headersResult # blush # foldMap (NEA.toArray >>> map (show >>> tagField "headers"))
+    , cookiesResult # blush # foldMap (NEA.toArray >>> map (show >>> tagField "cookies"))
+    , bodyResult # blush # foldMap (pure >>> map (tagField "body"))
+    ]
+
+  -- A part of the request the route's type names no field of is never collected.
+  readPart :: forall @fields a. ReadsFields fields => (RequestHandle -> Object a) -> RequestHandle -> Object a
+  readPart part request
+    | readsFields @fields = part request
+    | otherwise = Object.empty
 
   tagField field error = { field, error }
 

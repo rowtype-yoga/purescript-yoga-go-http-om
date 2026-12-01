@@ -13,6 +13,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/i-am-the-slime/iris-go/eventloop"
 	"github.com/i-am-the-slime/iris-go/exception"
@@ -49,6 +50,7 @@ type route struct {
 	pattern   string
 	bodyKind  string
 	segments  []segment
+	captures  []string
 	literals  int
 	signature string
 	handler   func(*handle) func(func())
@@ -59,23 +61,39 @@ type segment struct {
 	capture string
 }
 
+// handle holds what every route needs and reads the rest of the request (query, headers,
+// cookies) only when the route asks, so a request costs what its route reads.
 type handle struct {
-	writer       http.ResponseWriter
-	pathNames    []string
-	pathValues   []string
-	queryNames   []string
-	queryValues  [][]string
-	headerNames  []string
-	headerValues []string
-	cookieNames  []string
-	cookieValues []string
-	formNames    []string
-	formValues   [][]string
-	kind         string
-	body         string
-	bodyPresent  bool
-	sent         atomic.Bool
+	writer     http.ResponseWriter
+	request    *http.Request
+	route      *route
+	pathValues []string
+	pathStore  [2]string
+	body       string
+	form       *repeated
+	query      *repeated
+	headers    *pairs
+	cookies    *pairs
+	lock       sync.Mutex // guards query, headers, cookies, finished and wake
+	wake       chan struct{}
+	sent       atomic.Bool
+	finished   bool
 }
+
+// repeated is a query or form: sorted names, each with all its values.
+type repeated struct {
+	names  []string
+	values [][]string
+}
+
+// pairs is headers or cookies: names, each with one value.
+type pairs struct {
+	names  []string
+	values []string
+}
+
+// Path segments up to this many are split on the stack.
+const stackSegments = 8
 
 func CreateServerImpl(maxBodyBytes int, headersMilliseconds, requestMilliseconds, keepAliveMilliseconds float64) *server {
 	return &server{
@@ -92,6 +110,8 @@ func AddRouteImpl(method string, pattern string, bodyKind string, handler func(*
 	for _, part := range segments {
 		if part.capture == "" {
 			added.literals++
+		} else {
+			added.captures = append(added.captures, part.capture)
 		}
 	}
 	added.signature = signature(segments)
@@ -176,19 +196,83 @@ func (s *server) closeFresh() {
 	s.fresh = nil
 }
 
-func PathNamesImpl(h *handle) []string      { return h.pathNames }
-func PathValuesImpl(h *handle) []string     { return h.pathValues }
-func QueryNamesImpl(h *handle) []string     { return h.queryNames }
-func QueryValuesImpl(h *handle) [][]string  { return h.queryValues }
-func HeaderNamesImpl(h *handle) []string    { return h.headerNames }
-func HeaderValuesImpl(h *handle) []string   { return h.headerValues }
-func CookieNamesImpl(h *handle) []string    { return h.cookieNames }
-func CookieValuesImpl(h *handle) []string   { return h.cookieValues }
-func FormNamesImpl(h *handle) []string      { return h.formNames }
-func FormValuesImpl(h *handle) [][]string   { return h.formValues }
-func BodyKindImpl(h *handle) string         { return h.kind }
-func BodyImpl(h *handle) string             { return h.body }
-func BodyPresentImpl(h *handle) bool        { return h.bodyPresent }
+func PathNamesImpl(h *handle) []string     { return h.route.captures }
+func PathValuesImpl(h *handle) []string    { return h.pathValues }
+func QueryNamesImpl(h *handle) []string    { return h.queryParts().names }
+func QueryValuesImpl(h *handle) [][]string { return h.queryParts().values }
+func HeaderNamesImpl(h *handle) []string   { return h.headerParts().names }
+func HeaderValuesImpl(h *handle) []string  { return h.headerParts().values }
+func CookieNamesImpl(h *handle) []string   { return h.cookieParts().names }
+func CookieValuesImpl(h *handle) []string  { return h.cookieParts().values }
+func FormNamesImpl(h *handle) []string     { return h.formParts().names }
+func FormValuesImpl(h *handle) [][]string  { return h.formParts().values }
+func BodyKindImpl(h *handle) string        { return h.route.bodyKind }
+func BodyImpl(h *handle) string            { return h.body }
+func BodyPresentImpl(h *handle) bool       { return h.body != "" }
+
+// queryParts, headerParts and cookieParts read their part of the request the first time a route
+// asks for it.
+func (h *handle) queryParts() *repeated {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if h.query == nil {
+		names, values := sortedValues(h.request.URL.Query())
+		h.query = &repeated{names: names, values: values}
+	}
+	return h.query
+}
+
+func (h *handle) headerParts() *pairs {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if h.headers == nil {
+		names, values := headers(h.request)
+		h.headers = &pairs{names: names, values: values}
+	}
+	return h.headers
+}
+
+func (h *handle) cookieParts() *pairs {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	if h.cookies == nil {
+		names, values := cookies(h.request.Header.Get("Cookie"))
+		h.cookies = &pairs{names: names, values: values}
+	}
+	return h.cookies
+}
+
+func (h *handle) formParts() *repeated {
+	if h.form == nil {
+		return &noFields
+	}
+	return h.form
+}
+
+var noFields repeated
+
+// finish is how the handler says it is done. One that finishes before it returns, as an IO
+// handler does, never makes the request wait on a channel.
+func (h *handle) finish() {
+	h.lock.Lock()
+	defer h.lock.Unlock()
+	h.finished = true
+	if h.wake != nil {
+		close(h.wake)
+	}
+}
+
+func (h *handle) awaitFinish() {
+	h.lock.Lock()
+	if h.finished {
+		h.lock.Unlock()
+		return
+	}
+	h.wake = make(chan struct{})
+	wake := h.wake
+	h.lock.Unlock()
+	<-wake
+}
 
 // SendResponseImpl writes the status, headers and body. A body is written only when hasBody and
 // the status allows one; defaultType is the content type when the headers name none.
@@ -224,44 +308,31 @@ func SendFailureImpl(h *handle) {
 }
 
 func (s *server) ServeHTTP(writer http.ResponseWriter, request *http.Request) {
-	path, err := decodePath(request.URL.EscapedPath())
+	var segments [stackSegments]string
+	path, err := decodePath(request.URL.EscapedPath(), segments[:0])
 	if err != nil {
 		plain(writer, http.StatusBadRequest, "Malformed percent-encoding in request path")
 		return
 	}
-	var matches []match
-	for _, candidate := range s.table() {
-		if values, ok := candidate.match(path); ok {
-			matches = append(matches, match{route: candidate, values: values})
+	routes := s.table()
+	selected, known := selectRoute(routes, path, strings.ToUpper(request.Method))
+	if selected == nil {
+		if !known {
+			plain(writer, http.StatusNotFound, "Not Found")
+			return
 		}
-	}
-	if len(matches) == 0 {
-		plain(writer, http.StatusNotFound, "Not Found")
-		return
-	}
-	selected, ok := selectMethod(matches, strings.ToUpper(request.Method))
-	if !ok {
-		writer.Header().Set("Allow", allowed(matches))
+		writer.Header().Set("Allow", allowed(routes, path))
 		plain(writer, http.StatusMethodNotAllowed, "Method Not Allowed")
 		return
 	}
-	h := &handle{writer: writer, kind: selected.route.bodyKind}
-	for index, part := range selected.route.segments {
-		if part.capture != "" {
-			h.pathNames = append(h.pathNames, part.capture)
-			h.pathValues = append(h.pathValues, selected.values[index])
-		}
-	}
-	h.queryNames, h.queryValues = sortedValues(request.URL.Query())
-	h.headerNames, h.headerValues = headers(request)
-	h.cookieNames, h.cookieValues = cookies(request.Header.Get("Cookie"))
-	if status, message := s.readBody(selected.route.bodyKind, request, h); status != 0 {
+	h := &handle{writer: writer, request: request, route: selected}
+	h.pathValues = captured(selected, path, h.pathStore[:0])
+	if status, message := s.readBody(selected.bodyKind, request, h); status != 0 {
 		plain(writer, status, message)
 		return
 	}
-	done := make(chan struct{})
-	selected.route.handler(h)(func() { close(done) })
-	<-done
+	selected.handler(h)(h.finish)
+	h.awaitFinish()
 	if h.sent.CompareAndSwap(false, true) {
 		plain(writer, http.StatusInternalServerError, "Internal Server Error")
 	}
@@ -283,18 +354,19 @@ func (s *server) readBody(kind string, request *http.Request, h *handle) (int, s
 	if request.ContentLength > s.maxBodyBytes {
 		return http.StatusRequestEntityTooLarge, "Payload Too Large"
 	}
-	data, err := io.ReadAll(io.LimitReader(request.Body, s.maxBodyBytes+1))
+	data, err := s.readAll(request)
 	if err != nil {
 		return http.StatusBadRequest, err.Error()
 	}
 	if int64(len(data)) > s.maxBodyBytes {
 		return http.StatusRequestEntityTooLarge, "Payload Too Large"
 	}
-	h.bodyPresent = len(data) > 0
-	if !h.bodyPresent {
+	if len(data) == 0 {
 		return 0, ""
 	}
-	mediaType := strings.ToLower(strings.TrimSpace(strings.SplitN(request.Header.Get("Content-Type"), ";", 2)[0]))
+	body := unsafe.String(unsafe.SliceData(data), len(data))
+	mediaType, _, _ := strings.Cut(request.Header.Get("Content-Type"), ";")
+	mediaType = strings.ToLower(strings.TrimSpace(mediaType))
 	switch kind {
 	case "text":
 		if mediaType != "text/plain" {
@@ -308,51 +380,80 @@ func (s *server) readBody(kind string, request *http.Request, h *handle) (int, s
 		if mediaType != "application/x-www-form-urlencoded" {
 			return http.StatusUnsupportedMediaType, "Expected application/x-www-form-urlencoded request body"
 		}
-		form, err := url.ParseQuery(string(data))
+		form, err := url.ParseQuery(body)
 		if err != nil {
 			return http.StatusBadRequest, err.Error()
 		}
-		h.formNames, h.formValues = sortedValues(form)
+		names, values := sortedValues(form)
+		h.form = &repeated{names: names, values: values}
 	}
-	h.body = string(data)
+	h.body = body
 	return 0, ""
 }
 
-type match struct {
-	route  route
-	values []string
+// readAll reads the body, up to one byte past the limit. A body whose length the client sent
+// (net/http reads no further than that) goes into a buffer of exactly that size; nothing writes
+// to the buffer afterwards, so the body string shares it.
+func (s *server) readAll(request *http.Request) ([]byte, error) {
+	if request.ContentLength <= 0 {
+		return io.ReadAll(io.LimitReader(request.Body, s.maxBodyBytes+1))
+	}
+	data := make([]byte, request.ContentLength)
+	if _, err := io.ReadFull(request.Body, data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
-func (r route) match(path []string) ([]string, bool) {
+// selectRoute finds, among the routes whose shape fits the path, the one for the method with the
+// most literal segments, and says whether any route fits the path at all.
+func selectRoute(routes []route, path []string, method string) (*route, bool) {
+	var best *route
+	known := false
+	for index := range routes {
+		candidate := &routes[index]
+		if !candidate.fits(path) {
+			continue
+		}
+		known = true
+		if candidate.method == method && (best == nil || candidate.literals > best.literals) {
+			best = candidate
+		}
+	}
+	return best, known
+}
+
+func (r *route) fits(path []string) bool {
 	if len(r.segments) != len(path) {
-		return nil, false
+		return false
 	}
 	for index, part := range r.segments {
 		if part.capture == "" && part.literal != path[index] {
-			return nil, false
+			return false
 		}
 	}
-	return path, true
+	return true
 }
 
-func selectMethod(matches []match, method string) (match, bool) {
-	var best match
-	found := false
-	for _, candidate := range matches {
-		if candidate.route.method == method && (!found || candidate.route.literals > best.route.literals) {
-			best, found = candidate, true
+// captured appends the path's values at the route's captures to store.
+func captured(r *route, path []string, store []string) []string {
+	if len(r.captures) == 0 {
+		return nil
+	}
+	for index, part := range r.segments {
+		if part.capture != "" {
+			store = append(store, path[index])
 		}
 	}
-	return best, found
+	return store
 }
 
-func allowed(matches []match) string {
-	seen := map[string]bool{}
+func allowed(routes []route, path []string) string {
 	var methods []string
-	for _, candidate := range matches {
-		if !seen[candidate.route.method] {
-			seen[candidate.route.method] = true
-			methods = append(methods, candidate.route.method)
+	for index := range routes {
+		candidate := &routes[index]
+		if candidate.fits(path) && !slices.Contains(methods, candidate.method) {
+			methods = append(methods, candidate.method)
 		}
 	}
 	sort.Strings(methods)
@@ -390,16 +491,24 @@ func split(path string) []string {
 	return strings.Split(strings.TrimPrefix(path, "/"), "/")
 }
 
-func decodePath(escaped string) ([]string, error) {
-	parts := split(escaped)
-	for index, part := range parts {
+// decodePath appends the path's decoded segments to parts, splitting it as split does.
+func decodePath(escaped string, parts []string) ([]string, error) {
+	if escaped == "/" || escaped == "" {
+		return parts, nil
+	}
+	rest := strings.TrimPrefix(escaped, "/")
+	for {
+		part, after, more := strings.Cut(rest, "/")
 		decoded, err := url.PathUnescape(part)
 		if err != nil {
 			return nil, err
 		}
-		parts[index] = decoded
+		parts = append(parts, decoded)
+		if !more {
+			return parts, nil
+		}
+		rest = after
 	}
-	return parts, nil
 }
 
 func sortedValues(values url.Values) ([]string, [][]string) {
@@ -416,8 +525,8 @@ func sortedValues(values url.Values) ([]string, [][]string) {
 }
 
 func headers(request *http.Request) ([]string, []string) {
-	names := []string{"host"}
-	values := []string{request.Host}
+	names := append(make([]string, 0, len(request.Header)+1), "host")
+	values := append(make([]string, 0, len(request.Header)+1), request.Host)
 	for name, list := range request.Header {
 		names = append(names, strings.ToLower(name))
 		values = append(values, strings.Join(list, ", "))

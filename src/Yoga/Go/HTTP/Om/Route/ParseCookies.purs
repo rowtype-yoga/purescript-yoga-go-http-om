@@ -19,6 +19,7 @@ import Prim.RowList (class RowToList, RowList)
 import Prim.RowList as RL
 import Record as Record
 import Type.Proxy (Proxy(..))
+import Yoga.Go.HTTP.Om.Route.ReadsFields (class ReadsFields, class ReadsFieldsRL)
 import Yoga.HTTP.API.Route.HeaderValue (class HeaderValue, parseHeader)
 
 data CookieError
@@ -31,10 +32,10 @@ instance Show CookieError where
   show (MissingCookie name) = "Missing required cookie: " <> name
   show (InvalidCookieValue name reason) = "Invalid cookie '" <> name <> "': " <> reason
 
-class ParseCookies (cookies :: Row Type) where
+class ReadsFields cookies <= ParseCookies (cookies :: Row Type) where
   parseCookies :: Proxy cookies -> Object.Object String -> Either (NonEmptyArray CookieError) (Record cookies)
 
-instance (RowToList cookies rl, ParseCookiesRL rl cookies) => ParseCookies cookies where
+instance (RowToList cookies rl, ParseCookiesRL rl cookies, ReadsFieldsRL rl) => ParseCookies cookies where
   parseCookies _ = parseCookiesRL (Proxy :: Proxy rl)
 
 class ParseCookiesRL (rl :: RowList Type) (cookies :: Row Type) | rl -> cookies where

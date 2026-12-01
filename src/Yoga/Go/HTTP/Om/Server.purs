@@ -25,6 +25,12 @@ module Yoga.Go.HTTP.Om.Server
   , close
   , closeAff
   , requestData
+  , requestPathParams
+  , requestQuery
+  , requestHeaders
+  , requestCookies
+  , requestBodyPresent
+  , requestBody
   , sendResponse
   , sendResponseAff
   , sendResponseWithoutBody
@@ -37,8 +43,7 @@ import Data.Array as Array
 import Data.Either (Either(..), either)
 import Data.Newtype (class Newtype, un)
 import Data.Time.Duration (Milliseconds(..))
-import Data.Tuple (fst, snd)
-import Data.Tuple.Nested (type (/\), (/\))
+import Data.Tuple.Nested ((/\))
 import Effect (Effect)
 import Effect.Aff (Aff, attempt, launchAff_, makeAff, nonCanceler, throwError)
 import Effect.Class (liftEffect)
@@ -212,19 +217,40 @@ close server = do
 closeAff :: Server -> Aff Unit
 closeAff server = makeAff \done -> closeImpl server (done (Right unit)) $> nonCanceler
 
+-- | Every part of the request at once. A typed route reads only the parts its type names, one at
+-- | a time, with `requestPathParams` and its siblings.
 requestData :: RequestHandle -> RequestData
 requestData request =
-  { pathParams: object (pathNamesImpl request) (pathValuesImpl request)
-  , query: repeated (queryNamesImpl request) (queryValuesImpl request)
-  , headers: object (headerNamesImpl request) (headerValuesImpl request)
-  , cookies: object (cookieNamesImpl request) (cookieValuesImpl request)
-  , bodyPresent: bodyPresentImpl request
-  , body
+  { pathParams: requestPathParams request
+  , query: requestQuery request
+  , headers: requestHeaders request
+  , cookies: requestCookies request
+  , bodyPresent: requestBodyPresent request
+  , body: requestBody request
   }
-  where
-  body = case bodyKindImpl request of
-    "form" -> unsafeToForeign (repeated (formNamesImpl request) (formValuesImpl request))
-    _ -> unsafeToForeign (bodyImpl request)
+
+requestPathParams :: RequestHandle -> Object String
+requestPathParams request = object (pathNamesImpl request) (pathValuesImpl request)
+
+-- | One value as a string, several as an array.
+requestQuery :: RequestHandle -> Object Foreign
+requestQuery request = repeated (queryNamesImpl request) (queryValuesImpl request)
+
+-- | Lower-case names, with `host` among them.
+requestHeaders :: RequestHandle -> Object String
+requestHeaders request = object (headerNamesImpl request) (headerValuesImpl request)
+
+requestCookies :: RequestHandle -> Object String
+requestCookies request = object (cookieNamesImpl request) (cookieValuesImpl request)
+
+requestBodyPresent :: RequestHandle -> Boolean
+requestBodyPresent = bodyPresentImpl
+
+-- | The text of a text or JSON body, or a form's fields as `requestQuery` gives a query's.
+requestBody :: RequestHandle -> Foreign
+requestBody request = case bodyKindImpl request of
+  "form" -> unsafeToForeign (repeated (formNamesImpl request) (formValuesImpl request))
+  _ -> unsafeToForeign (bodyImpl request)
 
 -- | Answer with the status, headers and body: a string body is plain text, `null` and
 -- | `undefined` send no body, anything else is JSON.
@@ -252,8 +278,7 @@ sendReply { status, headers, body } request = case body of
       | otherwise -> send true (unsafeStringify value) jsonType
   where
   jsonType = "application/json; charset=utf-8"
-  send hasBody text defaultType = sendResponseImpl status (map fst entries) (map snd entries) hasBody text defaultType request
-  entries = Object.toUnfoldable headers :: Array (String /\ String)
+  send hasBody text defaultType = sendResponseImpl status (Object.keys headers) (Object.values headers) hasBody text defaultType request
 
 object :: Array String -> Array String -> Object String
 object names values = Object.fromFoldable (Array.zipWith (/\) names values)

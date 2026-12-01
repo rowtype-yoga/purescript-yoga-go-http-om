@@ -20,6 +20,7 @@ import Prim.RowList (RowList)
 import Prim.RowList as RL
 import Record as Record
 import Type.Proxy (Proxy(..))
+import Yoga.Go.HTTP.Om.Route.ReadsFields (class ReadsFields, class ReadsFieldsRL)
 import Unsafe.Coerce (unsafeCoerce)
 import Yoga.HTTP.API.Path (class ParseParam, parseParam)
 import Yoga.JSON (read)
@@ -40,10 +41,10 @@ readQueryValues foreignValue = case arrayResult of
   stringResult :: Either String String
   stringResult = lmap show (read foreignValue)
 
-class ParseQueryParamsFromObject (query :: Row Type) where
+class ReadsFields query <= ParseQueryParamsFromObject (query :: Row Type) where
   parseQueryParamsFromObject :: Proxy query -> Object Foreign -> Either (Array String) (Record query)
 
-instance (RL.RowToList query rl, ParseQueryParamsFromObjectRL rl query) => ParseQueryParamsFromObject query where
+instance (RL.RowToList query rl, ParseQueryParamsFromObjectRL rl query, ReadsFieldsRL rl) => ParseQueryParamsFromObject query where
   parseQueryParamsFromObject _ = parseQueryParamsFromObjectRL (Proxy :: Proxy rl)
 
 class ParseQueryParamsFromObjectRL (rl :: RowList Type) (query :: Row Type) | rl -> query where
